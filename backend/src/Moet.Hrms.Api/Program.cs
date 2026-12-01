@@ -79,7 +79,9 @@ app.UseRateLimiter();
 app.UseAuthorization();
 app.UseMiddleware<BackofficeCsrf>();
 
-app.MapGet("/healthz", () => Results.Ok(new { ok = true }));
+// The version of the running build (wwwroot/version.json, written by the staff app's build), for checking a deployment.
+var build = AppBuild.Read(Path.Combine(backofficeSite ?? Path.Combine(app.Environment.ContentRootPath, "wwwroot"), "version.json"));
+app.MapGet("/healthz", () => Results.Ok(new { ok = true, version = build.Version, commit = build.Commit }));
 PortalEndpoints.Map(app);
 BackofficeEndpoints.Map(app);
 AgentProxy.MapInternal(app);
@@ -91,3 +93,19 @@ if (cfg["MIGRATE_ON_START"] != "0")
 app.Run();
 
 public partial class Program;
+
+/// <summary>Version and commit of the running build, from version.json; "dev" when it was not built that way.</summary>
+sealed record AppBuild(string Version, string Commit)
+{
+    public static AppBuild Read(string path)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            var r = doc.RootElement;
+            return new(r.TryGetProperty("version", out var v) ? v.GetString() ?? "dev" : "dev",
+                       r.TryGetProperty("commit", out var c) ? c.GetString() ?? "" : "");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { return new("dev", ""); }
+    }
+}

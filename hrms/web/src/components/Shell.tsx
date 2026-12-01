@@ -294,6 +294,7 @@ export function Shell({ children }: { children: ReactNode }) {
           <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden"><NavList collapsed={collapsed} /></div>
           <div className={`border-t border-aeblack-100 ${collapsed ? "p-2" : "p-3"}`}>
             <UserMenu placement="sidebar" collapsed={collapsed} />
+            {!collapsed && <p className="mt-2 px-2 text-xs text-aeblack-500" title={__APP_COMMIT__ || undefined}>{t("app.version")} <bdi>{__APP_VERSION__}</bdi></p>}
           </div>
         </aside>
         <main id="main" className="mh-main min-w-0 flex-1 px-4 pt-6 pb-24 sm:px-8 sm:pt-8"><ErrorBoundary key={loc.pathname}>{children}</ErrorBoundary></main>

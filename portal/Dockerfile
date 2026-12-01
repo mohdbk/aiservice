@@ -2,6 +2,9 @@
 # Build context: the portal/ folder.
 FROM node:22-slim AS web
 WORKDIR /web
+# The commit goes into version.json (shown by /healthz); Railway passes its own.
+ARG GIT_COMMIT=""
+ARG RAILWAY_GIT_COMMIT_SHA=""
 COPY web/package.json ./
 RUN npm install --no-audit --no-fund
 COPY web/ ./
@@ -22,4 +25,8 @@ COPY --from=web /web/dist wwwroot
 ENV ASPNETCORE_HTTP_PORTS=8080
 EXPOSE 8080
 USER $APP_UID
+ARG APP_VERSION=dev
+ARG GIT_COMMIT=""
+LABEL org.opencontainers.image.version=$APP_VERSION org.opencontainers.image.revision=$GIT_COMMIT \
+      org.opencontainers.image.vendor="Ministry of Economy & Tourism"
 ENTRYPOINT ["dotnet", "Moet.Careers.Portal.dll"]

@@ -1793,5 +1793,6 @@
  "ai.err.no_model": "لم يُضبط نموذج اللغة بعد.",
  "ai.err.other": "حدث خطأ أثناء التقييم. أعد المحاولة لاحقًا.",
  "nav.group.candidates": "المرشحون",
- "list.search_placeholder": "ابحث في هذه القائمة"
+ "list.search_placeholder": "ابحث في هذه القائمة",
+ "app.version": "الإصدار"
 }

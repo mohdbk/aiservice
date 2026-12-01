@@ -1,8 +1,11 @@
 # MoET recruitment backoffice (Ministry of Economy & Tourism): the staff app, the API and the recruitment assistant in one
-# image, the same app as the backoffice site on IIS. Build context: the repository root
+# image. Build context: the repository root
 # (docker build -f deploy/hrms.Dockerfile .).
 FROM node:22-slim AS web
 WORKDIR /web
+# The commit goes into version.json (shown by /healthz); Railway passes its own.
+ARG GIT_COMMIT=""
+ARG RAILWAY_GIT_COMMIT_SHA=""
 COPY hrms/web/package.json ./
 RUN npm install --no-audit --no-fund
 COPY hrms/web/ ./
@@ -34,4 +37,8 @@ RUN /app/.playwright/node/linux-x64/node /app/.playwright/package/cli.js install
 ENV ASPNETCORE_HTTP_PORTS=8080 TRUST_PROXY=1
 EXPOSE 8080
 USER $APP_UID
+ARG APP_VERSION=dev
+ARG GIT_COMMIT=""
+LABEL org.opencontainers.image.version=$APP_VERSION org.opencontainers.image.revision=$GIT_COMMIT \
+      org.opencontainers.image.vendor="Ministry of Economy & Tourism"
 ENTRYPOINT ["dotnet", "Moet.Hrms.Api.dll"]

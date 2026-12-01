@@ -13,9 +13,11 @@ a HRMS assistant. Arabic first, on the UAE Design System.
 | `portal/web/` | The candidate site (React) |
 | `portal/host/` | The candidate site's small .NET server: serves the site and calls the API with a service key |
 | `portal/server/` | Design preview only: the earlier Node server with mock data, used for screenshots and local design work. Not deployed |
-| `deploy/iis/` | Windows Server and IIS: build and install scripts for the two sites |
+| `deploy/` | Docker: the HRMS image (`hrms.Dockerfile`), `docker-compose.yml` and `.env.example` for the Linux servers |
+| `scripts/release.py` | Makes a release: version, changelog, tag |
 | `e2e/` | Browser tests, design audit and the walkthrough film |
-| `docs/ON_PREM.md` | **On-premises deployment guide** (IIS and containers, settings, security) |
+| `docs/ON_PREM.md` | **On-premises deployment guide** (Docker on Linux, versions, settings, security) |
+| `CHANGELOG.md` | What changed in each version |
 | `docs/SERVICES.md` | Services and every setting |
 
 ## How it works
@@ -31,6 +33,10 @@ Candidate browser ──► Careers portal site (DMZ) ──service key──►
 
 ## Deploying
 
-- **IIS (two sites):** `deploy/iis/README.md`, then `docs/ON_PREM.md` section 3.
-- **Containers:** `deploy/hrms.Dockerfile` (repository root as context) and `portal/Dockerfile`; `docs/SERVICES.md`.
-- **Demo:** Railway deploys `main`: the same two apps, SQL Server and the Demo Seed job.
+- **Linux servers (Docker):** two images, `hrms` and `portal`, published to the GitLab container registry for each
+  release. `deploy/docker-compose.yml` runs them; `docs/ON_PREM.md` section 3.
+- **Versions:** `VERSION` holds the current version and `CHANGELOG.md` what changed. A release is one command,
+  `python3 scripts/release.py patch|minor|major --push`; the GitLab pipeline then builds, tests and publishes the
+  images and the release notes (`docs/ON_PREM.md` section 2). Updating a server is changing `HRMS_VERSION` and
+  `docker compose pull && docker compose up -d`.
+- **Demo:** Railway deploys `main` from GitHub: the same two apps, SQL Server and the Demo Seed job.

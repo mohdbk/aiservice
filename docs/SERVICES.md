@@ -1,6 +1,6 @@
 # HRMS and Careers Portal Services
 
-Made by the Ministry of Economy & Tourism. Everything is in this repository. Two apps, the same on IIS, in containers and
+Made by the Ministry of Economy & Tourism. Everything is in this repository. Two apps, the same as Docker images on the ministry servers and
 on the Railway demo:
 
 | Service | Folder | Image | Public | Purpose |
@@ -41,8 +41,8 @@ Candidate browser  ->  Portal (.NET)  --service key-->  HRMS /api/portal
 
 ## On-Prem
 
-- Windows Server and IIS: `deploy/iis` and `docs/ON_PREM.md` section 3 (two IIS sites: HRMS, with the staff app, API and assistant in one app, and the careers portal).
-- Containers: the two images above. Publish HRMS to staff only and the portal to the internet (in the DMZ); SQL Server stays internal.
+- Linux servers with Docker: `deploy/docker-compose.yml` and `docs/ON_PREM.md` section 3 (the `hrms` image, with the staff app, API and assistant in one app, and the `portal` image). Publish HRMS to staff only and the portal to the internet (in the DMZ); SQL Server stays internal.
+- Each container's `/healthz` shows the running version; `docs/ON_PREM.md` section 2 covers releases and updates.
 - Use a licensed SQL Server edition, on storage with 512-byte or 4 KB sectors, and back it up.
 
 ## Demo on Railway

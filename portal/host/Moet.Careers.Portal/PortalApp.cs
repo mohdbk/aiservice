@@ -49,6 +49,20 @@ public sealed partial class PortalApp(PortalSettings cfg, HrmsApi api, RateLimit
 
     readonly ConcurrentDictionary<string, (JsonNode? Value, DateTime Until)> configCache = new();
 
+    // Version and commit of the running build (wwwroot/version.json, written by the web build).
+    readonly (string Version, string Commit) build = ReadBuild(Path.Combine(cfg.WebDist, "version.json"));
+
+    static (string, string) ReadBuild(string path)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            var r = doc.RootElement;
+            return (r.TryGetProperty("version", out var v) ? v.GetString() ?? "dev" : "dev", r.TryGetProperty("commit", out var c) ? c.GetString() ?? "" : "");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return ("dev", ""); }
+    }
+
     // ---------------------------------------------------------------- entry
 
     public async Task HandleAsync(HttpContext ctx)
@@ -57,7 +71,7 @@ public sealed partial class PortalApp(PortalSettings cfg, HrmsApi api, RateLimit
         var path = ctx.Request.Path.Value ?? "/";
         try
         {
-            if (path == "/healthz") { await Send(ctx, 200, new { ok = true }); return; }
+            if (path == "/healthz") { await Send(ctx, 200, new { ok = true, version = build.Version, commit = build.Commit }); return; }
             if (path.StartsWith("/api/", StringComparison.Ordinal)) { await ApiAsync(ctx, path); return; }
             await WebAsync(ctx, path);
         }

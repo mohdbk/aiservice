@@ -1,0 +1,184 @@
+# GitLab CI for HRMS and the Careers Portal (Ministry of Economy & Tourism).
+#
+#   merge requests and main:  checks and tests; main also builds images tagged "main" for a test server
+#   tags vX.Y.Z:              checks and tests, then images tagged X.Y.Z, X.Y and latest, and the GitLab release
+#
+# Make a release with `python3 scripts/release.py patch|minor|major --push` (docs/ON_PREM.md section 2).
+#
+# Runner: a Docker executor. The image jobs use Docker-in-Docker, so that runner needs `privileged = true`. If the
+# registry is served over plain HTTP, add "--insecure-registry=host:port" to the dind service's command in .images. If the runner cannot
+# reach Docker Hub or mcr.microsoft.com, point the *_IMAGE variables at the ministry's mirror.
+
+variables:
+  PYTHON_IMAGE: python:3.12-slim
+  NODE_IMAGE: node:22
+  DOTNET_IMAGE: mcr.microsoft.com/dotnet/sdk:10.0
+  MSSQL_IMAGE: mcr.microsoft.com/mssql/server:2022-latest
+  DOCKER_IMAGE: docker:27
+  DIND_IMAGE: docker:27-dind
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  NUGET_PACKAGES: "$CI_PROJECT_DIR/.nuget"
+  npm_config_cache: "$CI_PROJECT_DIR/.npm"
+
+stages: [check, test, build, release]
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+# ------------------------------------------------------------------------------------------------ check
+
+house-style:
+  stage: check
+  image: $PYTHON_IMAGE
+  script:
+    - python3 scripts/release.py --check
+    - |
+      if [ -n "$CI_COMMIT_TAG" ] && [ "v$(cat VERSION)" != "$CI_COMMIT_TAG" ]; then
+        echo "The tag $CI_COMMIT_TAG does not match VERSION ($(cat VERSION))"; exit 1
+      fi
+    - |
+      python3 - <<'PY'
+      import pathlib, sys
+      skip = {".git", "node_modules", "bin", "obj", "dist", ".nuget", ".npm"}
+      bad = [f"{p}:{i}" for p in pathlib.Path(".").rglob("*")
+             if p.is_file() and not skip & set(p.parts) and p.suffix in {".cs", ".ts", ".tsx", ".js", ".mjs", ".json", ".md", ".yml", ".sql", ".ps1", ".config", ".html", ".css"}
+             for i, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1)
+             if chr(0x2014) in line]
+      print("\n".join(bad)); sys.exit(1 if bad else 0)
+      PY
+
+# ------------------------------------------------------------------------------------------------- test
+
+backend:
+  stage: test
+  image: $DOTNET_IMAGE
+  services:
+    - name: $MSSQL_IMAGE
+      alias: sqlserver
+      variables:
+        ACCEPT_EULA: "Y"
+        MSSQL_SA_PASSWORD: "Ci-Strong-Password-123"
+        MSSQL_PID: Developer
+  variables:
+    TEST_DB_CONNECTION: "Server=sqlserver,1433;Database=MoetHrmsCi;User Id=sa;Password=Ci-Strong-Password-123;TrustServerCertificate=True;Encrypt=False"
+  cache:
+    key: nuget-backend
+    paths: [.nuget]
+  script:
+    - cd backend
+    - dotnet restore Moet.Hrms.slnx
+    - dotnet build Moet.Hrms.slnx --no-restore -c Release
+    - dotnet test tests/Moet.Hrms.Domain.Tests --no-build -c Release
+    - dotnet test tests/Moet.Hrms.Agent.Tests --no-build -c Release --filter "FullyQualifiedName!~LiveEvals"
+    # Chromium for the PDF letter tests.
+    - pwsh src/Moet.Hrms.Api/bin/Release/net10.0/playwright.ps1 install --with-deps --only-shell chromium
+    # SQL Server takes a little while to accept sign-ins.
+    - for i in $(seq 1 30); do (echo > /dev/tcp/sqlserver/1433) 2>/dev/null && break; sleep 3; done
+    - dotnet test tests/Moet.Hrms.Api.Tests --no-build -c Release --filter "FullyQualifiedName!~VirusScanTests&FullyQualifiedName!~LoadTests"
+
+portal-host:
+  stage: test
+  image: $DOTNET_IMAGE
+  cache:
+    key: nuget-portal
+    paths: [.nuget]
+  script:
+    - cd portal/host
+    - dotnet test Moet.Careers.Portal.slnx -c Release
+
+web:
+  stage: test
+  image: $NODE_IMAGE
+  parallel:
+    matrix:
+      - APP: [hrms/web, portal/web]
+  cache:
+    key: npm
+    paths: [.npm]
+  script:
+    - cd $APP
+    - npm install --no-audit --no-fund
+    - npm run typecheck
+    - npm run build
+    - test -f dist/version.json && cat dist/version.json
+
+# ------------------------------------------------------------------------------------------------ build
+
+.images:
+  stage: build
+  image: $DOCKER_IMAGE
+  services:
+    - name: $DIND_IMAGE
+      alias: docker
+      command: ["--tls=false", "--host=tcp://0.0.0.0:2375"]
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  before_script:
+    - for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 2; done
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  script:
+    - VERSION=$(cat VERSION)
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        TAGS="$VERSION ${VERSION%.*} latest"
+      else
+        TAGS="main main-$CI_COMMIT_SHORT_SHA"
+      fi
+    - |
+      build() {  # name, Dockerfile, context
+        image="$CI_REGISTRY_IMAGE/$1"
+        docker pull "$image:main" 2>/dev/null || true
+        args=""; for t in $TAGS; do args="$args -t $image:$t"; done
+        docker build --cache-from "$image:main" -f "$2" \
+          --build-arg APP_VERSION="$VERSION" --build-arg GIT_COMMIT="$CI_COMMIT_SHA" $args "$3"
+        for t in $TAGS; do docker push "$image:$t"; done
+      }
+    - build hrms deploy/hrms.Dockerfile .
+    - build portal portal/Dockerfile portal
+    # The portal image starts and reports its version (HRMS needs SQL Server, so its start is checked in the test stage).
+    - |
+      docker run -d --name po -e HRMS_API_URL=http://127.0.0.1:1 -e CAREERS_PORTAL_API_KEY=k -e CAREERS_PORTAL_API_SECRET=s \
+        -e COOKIE_SECURE=0 -e SESSION_SECRET=ci-only-session-secret-0123456789 "$CI_REGISTRY_IMAGE/portal:${TAGS%% *}"
+      for i in $(seq 1 20); do docker exec po bash -c "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.0\r\n\r\n' >&3 && cat <&3" | grep "\"version\":\"$VERSION\"" && break; sleep 1; done
+      docker exec po bash -c "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.0\r\n\r\n' >&3 && cat <&3" | grep -q "\"version\":\"$VERSION\""
+
+images:main:
+  extends: .images
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+images:release:
+  extends: .images
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+
+# ---------------------------------------------------------------------------------------------- release
+
+# The GitLab release for the tag, with the version's notes from CHANGELOG.md and the image names.
+release:
+  stage: release
+  image: $PYTHON_IMAGE
+  needs: [images:release]
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+  script:
+    - |
+      python3 - <<'PY'
+      import json, os, re, urllib.request
+      v = open("VERSION").read().strip()
+      log = open("CHANGELOG.md", encoding="utf-8").read()
+      m = re.search(rf"^## {re.escape(v)}\b[^\n]*\n(.*?)(?=^## |\Z)", log, re.S | re.M)
+      reg = os.environ["CI_REGISTRY_IMAGE"]
+      notes = (m.group(1).strip() if m else "") + f"\n\n### Images\n\n- `{reg}/hrms:{v}`\n- `{reg}/portal:{v}`\n\n" \
+              f"Update a server: set `HRMS_VERSION={v}` in `.env`, then `docker compose pull && docker compose up -d`."
+      body = json.dumps({"name": f"HRMS {v}", "tag_name": os.environ["CI_COMMIT_TAG"], "description": notes}).encode()
+      req = urllib.request.Request(f"{os.environ['CI_API_V4_URL']}/projects/{os.environ['CI_PROJECT_ID']}/releases", data=body,
+                                   headers={"JOB-TOKEN": os.environ["CI_JOB_TOKEN"], "Content-Type": "application/json"})
+      print(urllib.request.urlopen(req).status, f"release HRMS {v} created")
+      PY

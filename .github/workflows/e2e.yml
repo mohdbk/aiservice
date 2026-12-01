@@ -1,6 +1,6 @@
 name: End to End
 
-# The whole stack in CI as on IIS: SQL Server, the HRMS app (API, assistant with a stand-in model, staff app), the
+# The whole stack in CI as in production: SQL Server, the HRMS app (API, assistant with a stand-in model, staff app), the
 # careers portal; then a phone browser
 # signs in and uses the assistant panel.
 on:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts the whole stack for the browser tests (Ministry of Economy & Tourism), as it runs on IIS: SQL Server is a CI
+# Starts the whole stack for the browser tests (Ministry of Economy & Tourism), as in production: SQL Server is a CI
 # service; the HRMS app (API, assistant and staff app from wwwroot) on :5080; the careers portal on :8080; and a
 # stand-in model on :9000. Then loads the demo data.
 # Settings (environment): DB_NAME, MODEL_SCRIPT (default e2e/fake-model.mjs), RUN_WORKERS (default 0), and API_LLM_MODEL

@@ -2,240 +2,176 @@
 
 **Ministry of Economy & Tourism: HRMS (Human Resources Management System) and Careers Portal**
 
-This guide covers moving the system from the Railway demo to ministry servers, on **Windows Server with IIS** (section 3)
-or on **containers** (section 4). Nothing in the production setup depends on Railway or on any outside service: the
-model, email, virus scanning and backups all point at ministry systems.
+This guide covers moving the system from the Railway demo to ministry **Linux servers with Docker**. Nothing in the
+production setup depends on Railway or on any outside service: the model, email, virus scanning and backups all point
+at ministry systems.
 
 ---
 
 ## 1. What you are deploying
 
-Two apps, each one ASP.NET Core (.NET 10) site, plus SQL Server and the ministry's own services:
+Two apps, each one ASP.NET Core (.NET 10) container image, plus SQL Server and the ministry's own services:
 
-| App | Folders | What is in it | Who reaches it |
-|---|---|---|---|
-| **HRMS** | `backend` (with the assistant in `backend/src/Moet.Hrms.Agent`), `hrms/web` | The staff app (React), the API on SQL Server (portal API, staff API, background jobs for emails, scoring, reminders and backups, PDF letters) and the HRMS assistant (Microsoft Agent Framework), in one app | Staff only (internal network or VPN) |
-| **Careers portal** | `portal/host`, `portal/web` | The candidate site (React) and its small server, the only part that calls the API, with a service key | Internet (DMZ) |
-| **SQL Server** | | 2019 or later, licensed edition. The HRMS creates and updates the schema itself on start | No |
-| **Model server** | | Any OpenAI-compatible endpoint (vLLM recommended), in-country or on-prem | No |
-| **ClamAV** | | Virus scanning of every upload (`CLAMAV_HOST`) | Recommended |
-| **OCR service** | | Optional (`OCR_URL`): reads scanned and photographed CVs. Without it, the AI model reads them from the page images if it accepts images (`LLM_VISION_MODEL`, or the main model; `CV_READ_WITH_MODEL=0` turns this off); otherwise they are marked unreadable for a person to check | Optional |
+| App | Image | Folders | What is in it | Who reaches it |
+|---|---|---|---|---|
+| **HRMS** | `hrms` | `backend` (with the assistant in `backend/src/Moet.Hrms.Agent`), `hrms/web` | The staff app (React), the API on SQL Server (portal API, staff API, background jobs for emails, scoring, reminders and backups, PDF letters with Chromium and the Noto fonts) and the HRMS assistant, in one app | Staff only (internal network or VPN) |
+| **Careers portal** | `portal` | `portal/host`, `portal/web` | The candidate site (React) and its small server, the only part that calls the API, with a service key | Internet (DMZ) |
+| **SQL Server** | | | 2019 or later, licensed edition. HRMS creates and updates the schema itself on start | No |
+| **Model server** | | | Any OpenAI-compatible endpoint (vLLM recommended), in-country or on-prem | No |
+| **ClamAV** | `clamav/clamav` | | Virus scanning of every upload (in the compose file) | Recommended |
+| **OCR service** | | | Optional (`OCR_URL`): reads scanned and photographed CVs. Without it, the AI model reads them from the page images if it accepts images (`LLM_VISION_MODEL`, or the main model; `CV_READ_WITH_MODEL=0` turns this off) | Optional |
 
 ```
-Staff browser ──HTTPS──► HRMS site (staff app + API + assistant) ──► SQL Server
-                                     │                                └──► model server, SMTP relay, ClamAV, OCR, backup store
-Candidate browser ──HTTPS──► Careers portal site (DMZ) ──service key──► HRMS site /api/portal
+Staff browser ──HTTPS──► reverse proxy ──► hrms container (staff app + API + assistant) ──► SQL Server
+                                                     └──► model server, SMTP relay, ClamAV, OCR, backup store
+Candidate browser ──HTTPS──► DMZ proxy / WAF ──► portal container ──service key──► hrms container /api/portal
 ```
 
 The staff app and its API share one address, so the staff sign-in cookie stays `SameSite=Strict` and the API's
-same-origin check holds. The assistant runs inside the HRMS app: it listens on the machine's loopback address
-only, and its tools call the API in memory as the signed-in staff member. The portal's server calls the API with
-`Authorization: token <key>:<secret>`; candidates' browsers never reach the API.
+same-origin check holds. The assistant runs inside the HRMS container on its loopback address only, and its tools
+call the API in memory as the signed-in staff member. The portal's server calls the API with
+`Authorization: token <key>:<secret>`; candidates' browsers never reach the API. Both containers are stateless:
+files, keys and sessions are in SQL Server, so a container can be replaced at any time.
 
 ---
 
-## 2. Choose a hosting model
+## 2. Versions and releases
 
-| | Windows Server and IIS (section 3) | Containers (section 4) |
-|---|---|---|
-| Fits | Ministry Windows estate, IIS skills, Windows patching and monitoring | A container platform (Kubernetes, OpenShift, Docker hosts) |
-| Package | One zip from the **IIS Package** workflow, installed by `Install-Moet.ps1` | One image per folder (`Dockerfile` in each) |
-| Sites | Two IIS sites: HRMS and careers portal | The same two apps as images, behind the platform's ingress |
+Each release has a version number (`VERSION` in the repository, `CHANGELOG.md` for what changed) and two images
+tagged with it in the GitLab container registry of this project:
 
-Both run the same code with the same settings (`docs/SERVICES.md`).
+```
+<registry>/hrms:1.4.2      <registry>/portal:1.4.2      (also 1.4 and latest)
+```
+
+- **major** (2.0.0): the servers need work to update: read the release notes first (new settings, a database step).
+- **minor** (1.5.0): new features; update by changing the version.
+- **patch** (1.4.3): fixes only.
+
+Each container's `/healthz` answers `{"ok":true,"version":"1.4.2","commit":"..."}`, and the HRMS menu shows the
+version at the bottom, so it is always clear what is running.
+
+**Making a release** (on an up-to-date `main`, after writing the changes under "Unreleased" in `CHANGELOG.md`):
+
+```bash
+python3 scripts/release.py minor --push     # or patch, major, or a version such as 1.5.0
+```
+
+It sets the version everywhere, commits, tags `v1.5.0` and pushes. The GitLab pipeline for the tag runs the checks
+and tests, builds both images, pushes them to the registry and creates the GitLab release with the notes. Pushes
+to `main` also build images tagged `main` for a test server.
 
 ---
 
-## 3. Windows Server and IIS
+## 3. Linux server and Docker
 
-### 3.1 Layout
-
-Two IIS sites, both plain ASP.NET Core apps hosted in-process. IIS needs only the .NET 10 Hosting Bundle: no URL
-Rewrite, no Application Request Routing, no Node.js.
-
-| IIS site | App pool | What is in it | Default bindings |
-|---|---|---|---|
-| MoET HRMS | `MoetHrms` | Staff app, API and assistant; always running (background jobs) | `https://hrms.moet.gov.ae`, plus `http://127.0.0.1:5080` for the portal on the same server |
-| MoET Careers Portal | `MoetCareersPortal` | Candidate site and its server | `https://careers.moet.gov.ae` |
-
-Usual placements:
-
-- **Two servers (recommended):** HRMS on an internal server, the portal on a DMZ server. The portal's
-  `HRMS_API_URL` is then the HRMS internal HTTPS address, and the firewall allows only the DMZ server to
-  reach it.
-- **One server:** both sites on one internal server, with only the portal's HTTPS published to the internet through
-  the reverse proxy or WAF. The portal reaches the API on `http://127.0.0.1:5080`.
-
-### 3.1a Keeping the portal to the portal API
-
-When the portal is on a DMZ server, its firewall rule opens one port on the HRMS server. Two settings keep that path to
-the portal API only:
-
-- **`PortalPort`** (and `PortalIpAddress`) in the HRMS section: an extra HTTPS binding, for example `5443` on the
-  server's internal address, with the site's certificate. Only `/api/portal` and `/healthz` answer on it; the staff
-  app and its API are "not found" there. Open only this port to the portal server, and set the portal's
-  `HRMS_API_URL` to it (for example `https://hrms.moet.gov.ae:5443`). The local port (`LocalPort`, `127.0.0.1:5080`,
-  for a portal on the same server) works the same way. The installer sets `PORTAL_ONLY_PORTS` from both.
-- **`PORTAL_API_ALLOWED_IPS`** in the HRMS settings: the portal server's address or range (and `127.0.0.1` for a portal
-  on the same server). Any other address is refused at the portal API, even with the key.
-
-### 3.2 Server prerequisites
+### 3.1 Server prerequisites
 
 | Item | Notes |
 |---|---|
-| Windows Server 2019 or later | 2022 or 2025 recommended |
-| IIS with **Application Initialization** | `Install-WindowsFeature Web-Server, Web-AppInit, Web-Scripting-Tools, Web-Mgmt-Console` |
-| **.NET 10 Hosting Bundle** | From [dotnet.microsoft.com](https://dotnet.microsoft.com/download/dotnet/10.0). Install it **after** IIS, then `net stop was /y` and `net start w3svc` |
-| TLS certificates | In `Cert:\LocalMachine\My`; the script takes the thumbprint |
+| Linux server | Any current distribution with Docker Engine 24 or later and the Compose plugin. 4 vCPU and 8 GB RAM for both apps (HRMS uses Chromium for letters); more for many staff |
+| Registry access | The server pulls from the GitLab registry: `docker login <registry>` once with a deploy token (GitLab: Settings > Repository > Deploy tokens, scope `read_registry`) |
+| Reverse proxy | nginx, HAProxy or the ministry's load balancer, with the TLS certificates, in front of each app |
+| SQL Server | Reachable from the server on 1433 |
 
-The servers need no internet access: the package carries the built apps and Chromium for PDF letters.
+The images carry everything they need (Chromium for PDF letters, fonts); the server needs no other internet access.
 
-### 3.3 Get the package
+### 3.2 Placement
 
-Download the **built** package, not GitHub's "Code > Download ZIP" (that is the source code):
+- **Two servers (recommended):** HRMS on an internal server, the portal on a DMZ server. Run only the `hrms` and
+  `clamav` services on the first (`docker compose up -d hrms clamav`) and only `portal` on the second, with
+  `HRMS_API_URL` set to the HRMS internal HTTPS address. The firewall allows only the DMZ server to reach it.
+- **One server:** both apps on one internal server, with only the portal published to the internet through the
+  reverse proxy or WAF. The compose file connects the portal to HRMS on the internal Docker network.
 
-- GitHub Actions, **IIS Package** workflow (runs on every change to the IIS files, or on demand), latest green run,
-  artifact `moet-hrms-iis`. The download is a zip holding `moet-hrms-iis.zip`: unzip both. The same run
-  installs the package on a fresh IIS and checks both sites; see section 3.9.
-- Or on a Windows build machine with the .NET 10 SDK, Node 22 and internet access:
-  `powershell -ExecutionPolicy Bypass -File deploy\iis\Build-Package.ps1` (writes `out\moet-hrms-iis.zip`).
+To keep the portal's path to the portal API only, set on HRMS `PORTAL_ONLY_PORTS` (ports where only `/api/portal` and
+`/healthz` answer; publish one such port to the DMZ server) and `PORTAL_API_ALLOWED_IPS` (the portal server's
+address or range).
 
-The package holds `hrms` (the app with the staff app in `wwwroot`), `portal` (the app with the candidate site in
-`wwwroot`), `ms-playwright` (Chromium), `iis` (the install script and settings example) and `VERSION.txt`.
+### 3.3 Install
 
-### 3.4 Settings
-
-Unzip on each server (for example to `C:\MoET\package`). In Windows PowerShell, run as administrator:
-
-```powershell
-cd C:\MoET\package
-copy iis\moet.settings.example.psd1 iis\moet.settings.psd1
-notepad iis\moet.settings.psd1
+```bash
+mkdir -p /opt/moet-hrms && cd /opt/moet-hrms
+# copy deploy/docker-compose.yml and deploy/.env.example from the release into this folder
+cp .env.example .env && chmod 600 .env && vi .env
+docker login <registry>
+docker compose pull
+docker compose up -d
+docker compose ps                      # both "healthy" after the first start
+curl -s localhost:8080/healthz         # HRMS: {"ok":true,"version":"1.0.0",...}
+curl -s localhost:8081/healthz         # portal
 ```
 
-The file names the sites, bindings and certificates, and holds each app's settings. `InstallRoot` must be a separate
-folder from the package (for example `D:\MoET\Hrms`). The script writes the settings into each site's
-`web.config` as environment variables and limits that folder to administrators, SYSTEM and the site's app pool. Keep
-the settings file where only administrators can read it, or delete it after installing and keep the values in the
-ministry's secrets store.
+Settings in `.env`:
 
-Must match between the two sites: the HRMS `PORTAL_API_KEY` and `PORTAL_API_SECRET` are the portal's
-`CAREERS_PORTAL_API_KEY` and `CAREERS_PORTAL_API_SECRET`.
+- `IMAGE_REGISTRY` and `HRMS_VERSION`: which release to run.
+- The HRMS `PORTAL_API_KEY` and `PORTAL_API_SECRET` are also the portal's key (the compose file passes them to both).
+- `AGENT_KEY` (16 characters or more) protects the assistant and encrypts secrets saved in the database (such as
+  model keys saved in Setup). Choose it once; changing it later makes those saved secrets unreadable.
+- Generate keys with `openssl rand -hex 32`. Keep `.env` readable by root only, or move the values to the
+  ministry's secrets store.
 
-`AGENT_KEY` (16 characters or more) protects the assistant inside HRMS and encrypts secrets saved in the
-database (such as model keys saved in Setup). Choose it once; changing it later makes those saved secrets unreadable,
-and they have to be entered again.
+The first start creates the database tables and can take a few minutes (the health check allows 5).
 
-Generate keys and secrets with, for example:
-`[Convert]::ToBase64String((1..32 | ForEach-Object { Get-Random -Maximum 256 }) -as [byte[]])`
+For a test server with its own SQL Server: set `SQL_SA_PASSWORD`, point `DB_CONNECTION` at `Server=sqlserver`, and
+start with `docker compose --profile with-db up -d`.
 
-For a first test without certificates: `HttpsPort = 0` and `HttpPort = 8081` (HRMS) or `8082` (portal); the script
-then also lets staff sign in over HTTP.
+### 3.4 SQL Server
 
-### 3.5 SQL Server
-
-- Create the database (for example `MoetHrms`) and give the HRMS account **db_owner** on it: the app runs
-  the schema scripts in `backend/src/Moet.Hrms.Infrastructure/Persistence/Schema` on every start, in order,
-  each once.
-- **Windows sign-in (recommended):** run the HRMS app pool as a gMSA or service account (`Identity` in the
-  settings file; for a gMSA, `MOET\svc-hrms$` with an empty password) and use `Integrated Security=True` in
-  `DB_CONNECTION`. With the default app pool identity on the same machine, the login is
-  `IIS AppPool\MoetHrms`.
-- **SQL sign-in:** `User Id=...;Password=...` in `DB_CONNECTION`.
-- Use `Encrypt=True` and a trusted certificate on SQL Server (`TrustServerCertificate=True` only for testing).
+- Create the database (for example `MoetHrms`) and give the HRMS login **db_owner** on it: the app runs the schema
+  scripts in `backend/src/Moet.Hrms.Infrastructure/Persistence/Schema` on every start, in order, each once.
+- Use a SQL login in `DB_CONNECTION` (`User Id=...;Password=...`), `Encrypt=True` and a trusted certificate on SQL
+  Server (`TrustServerCertificate=True` only for testing).
 - The first administrator comes from `ADMIN_EMAIL` and `ADMIN_PASSWORD` (12 characters or more) on the first start.
-  Remove `ADMIN_PASSWORD` from the settings afterwards and run the script again.
+  Remove `ADMIN_PASSWORD` from `.env` afterwards and run `docker compose up -d`.
 
-### 3.6 Install
+### 3.5 Update
 
-From the package folder, in the same administrator window, one line at a time:
-
-```powershell
-Set-ExecutionPolicy -Scope Process Bypass
-.\iis\Install-Moet.ps1                    # both sites on this server
-.\iis\Install-Moet.ps1 -Roles HRMS  # internal server only
-.\iis\Install-Moet.ps1 -Roles Portal      # DMZ server only
+```bash
+cd /opt/moet-hrms
+# back up the database first: HRMS updates the tables when it starts
+sed -i 's/^HRMS_VERSION=.*/HRMS_VERSION=1.5.0/' .env
+docker compose pull && docker compose up -d
+curl -s localhost:8080/healthz         # shows 1.5.0
 ```
 
-The script:
+Read the release notes (GitLab: Deploy > Releases, or `CHANGELOG.md`) before a **major** update. To go back,
+restore the database backup and set the previous version.
 
-1. Checks the Hosting Bundle, the package and the settings, and that the paired keys match.
-2. Copies each app to `InstallRoot` (`hrms`, `portal`, `ms-playwright`).
-3. Adds the settings to each app's `web.config` as environment variables.
-4. Creates or updates the app pools: no managed code, always running, no idle timeout, no scheduled recycling, one
-   worker at a time (background jobs and schema updates never run twice during a recycle), user profile loaded.
-5. Creates or updates the sites, bindings and certificates; anonymous requests run as the app pool, Windows and Basic
-   sign-in are off.
-6. Starts both and checks they answer on their HTTP or local bindings: the API, the staff app, the sign-in check and
-   the portal reaching the API. A site on HTTPS only is checked in a browser.
+### 3.6 Reverse proxy
 
-The HRMS first start creates the database tables and can take a few minutes; the script waits up to 5.
+- Forward HTTPS to `HRMS_PORT` (staff) and `PORTAL_PORT` (candidates). Both containers trust `X-Forwarded-For` and
+  `X-Forwarded-Proto` (`TRUST_PROXY=1`); on the portal, set `CLIENT_IP_HEADER` if the proxy uses another header (for
+  example `x-real-ip`), or `CLIENT_IP_FROM=last` when it appends to `X-Forwarded-For`.
+- Turn off response buffering for HRMS `/api/backoffice/agent/run` (nginx: `proxy_buffering off;`) so the assistant's streamed answers
+  are not held back.
+- Allow uploads up to 50 MB on HRMS and 32 MB on the portal (nginx: `client_max_body_size`).
 
-### 3.7 Update
+### 3.7 Logs and troubleshooting
 
-Unzip the new package, copy your `iis\moet.settings.psd1` into it, and run the same lines. Each site shows a short
-"Updating" page (IIS `app_offline.htm`) while its files are replaced. The database is updated on start, so take a
-database backup before updating; to go back, restore it and run the script from the previous package.
-
-### 3.8 How each site is set up
-
-- **HRMS:** IIS runs the app in-process. Built assets (`/assets/*`) are cached for a year, every other page path
-  returns the staff app (the React router), and `/api` is the API with its JSON errors. The security headers match the
-  container version (CSP, `frame-ancestors 'none'`, HSTS on HTTPS). Compression is off for dynamic responses so the
-  assistant's streamed answers are not held back. Uploads up to 50 MB.
-- **Assistant:** started by HRMS app on `127.0.0.1` with a free port; nothing else can call it (it needs
-  `AGENT_KEY` and a staff session). Its tools call the API in memory, through the same sign-in, same-origin and audit
-  checks as the browser.
-- **Careers portal:** IIS runs the portal server in-process; it serves the candidate pages and its small API and calls
-  the HRMS `/api/portal` with the service key. IIS gives it the real client address for its rate limits. If a
-  load balancer or WAF sits in front, set `TRUST_PROXY=1` and `CLIENT_IP_HEADER` to the header it sets (for example
-  `x-real-ip`), or `CLIENT_IP_FROM=last` when it appends to `X-Forwarded-For`.
-
-### 3.9 What the IIS Package workflow checks
-
-On a fresh Windows Server runner it installs IIS and the Hosting Bundle only, installs the package with
-`Install-Moet.ps1` under Windows PowerShell 5.1, and checks: the staff app, its routes, cached assets and headers; the
-API, encoded characters and the same-origin check (a write from another site is refused, a write from HRMS
-passes); that neither site serves its `web.config`; the portal's pages and assets, that it reaches the API with its key
-and that its same-origin check passes; and a PDF letter printed with the bundled Chromium. There is no SQL Server on
-the runner, so the API runs without its database there; the full journey with a database (including the assistant)
-runs in the End to End workflow, against the same two apps.
-
-### 3.10 PDF letters
-
-Offer and other letters are printed by Chromium (Playwright headless shell) from the same HTML as the preview. The
-package's `ms-playwright` folder is copied to `InstallRoot\ms-playwright` and HRMS finds it through
-`PLAYWRIGHT_BROWSERS_PATH`; nothing is downloaded and nothing is fetched while printing. For the same letter look as
-the Linux image, install the **Noto Sans** and **Noto Kufi Arabic** fonts on the server (Google Fonts, SIL Open Font
-License); otherwise Windows fonts with Arabic support are used.
-
-### 3.11 Logs and troubleshooting
-
-- Both apps log warnings and errors to the Windows **Event Log** (Application). For a start-up failure set
-  `stdoutLogEnabled="true"` in that site's `web.config` for a while and read `logs\stdout*`.
+- `docker compose logs -f hrms` (or `portal`); logs rotate at 5 x 20 MB per container.
 - With `OTEL_EXPORTER_OTLP_ENDPOINT` set, HRMS sends traces, metrics and logs to the ministry's OpenTelemetry
   collector. **System Health** in HRMS shows the database, email, scanner, model, assistant and backups.
 
 | Symptom | Cause and fix |
 |---|---|
-| "powershell" or "robocopy is not recognized" | The server's PATH lacks `C:\Windows\System32`. Open `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe` directly; the script itself calls Windows' tools by full path |
-| "Settings file not found" | Copy `iis\moet.settings.example.psd1` to `iis\moet.settings.psd1` and fill it in |
-| "The package has no 'HRMS' app" | That is the source code zip; download the built package (section 3.3) |
-| HTTP 500.19 | The .NET 10 Hosting Bundle is missing, or was installed before IIS: install it again |
-| HTTP 500.30 or 502.5 | The app did not start: Event Log, then `stdoutLogEnabled`. Often `DB_CONNECTION`, SQL permissions, or a portal setting missing (`SESSION_SECRET` under 32 characters, key or secret empty) |
-| Staff sign-in does nothing on HTTP | The sign-in cookie needs HTTPS. The script allows HTTP only when the site has no HTTPS binding |
-| The portal says the service is unavailable | It cannot reach `HRMS_API_URL`, or its key and secret differ from the HRMS |
-| HTTP 404.13 or 413 on uploads | Request size: 50 MB on HRMS, 32 MB on the portal |
-| PDF letters fail | The app pool cannot read `ms-playwright`, or `PLAYWRIGHT_BROWSERS_PATH` is wrong |
+| `pull access denied` | `docker login <registry>` with a deploy token, and check `IMAGE_REGISTRY` |
+| HRMS restarts on start | Usually `DB_CONNECTION` or SQL permissions: `docker compose logs hrms` |
+| Portal exits on start | A portal setting is missing: `SESSION_SECRET` under 32 characters, or the key or secret empty |
+| Staff sign-in does nothing | The sign-in cookie needs HTTPS in front (or `COOKIE_SECURE=0` for a first test over HTTP) |
+| The portal says the service is unavailable | It cannot reach `HRMS_API_URL`, or its key and secret differ from HRMS |
+| HTTP 413 on uploads | The reverse proxy's body size limit (section 3.6) |
 
 ---
 
-## 4. Containers
+## 4. Building the images by hand
 
-Two images, the same apps as the IIS sites: HRMS (`docker build -f deploy/hrms.Dockerfile .`, the staff
-app, API and assistant) and the careers portal (`docker build portal`). Publish HRMS to staff only and the
-portal to the internet (in the DMZ), and give SQL Server no public route. `docs/SERVICES.md` lists the settings. The
-HRMS image already contains Chromium and the Noto fonts.
+GitLab CI builds and publishes the images (section 2). To build one elsewhere, from the repository root:
+
+```bash
+docker build -f deploy/hrms.Dockerfile --build-arg APP_VERSION=$(cat VERSION) --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t hrms .
+docker build --build-arg APP_VERSION=$(cat VERSION) --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t portal portal
+```
 
 ---
 
@@ -257,7 +193,7 @@ Every setting, by part, is in `docs/SERVICES.md`. The ones needed to start:
 | `SESSION_SECRET` | | 32 characters or more; signs the candidate's session cookie |
 | `SESSION_HOURS` | 8 | Candidate session length |
 | `COOKIE_SECURE` | 1 | Session cookie only over HTTPS (and HSTS sent) |
-| `PORT` | 8080 | Port to listen on in a container (IIS chooses its own) |
+| `PORT` | 8080 | Port to listen on in the container |
 | `TRUST_PROXY` | 0 | Take the client address from a proxy header (a load balancer or WAF in front) |
 | `CLIENT_IP_HEADER` | `x-forwarded-for` | That header |
 | `CLIENT_IP_FROM` | `first` | `last` when the proxy in front appends the address it saw |
@@ -289,12 +225,11 @@ Every setting, by part, is in `docs/SERVICES.md`. The ones needed to start:
 
 - [ ] **Inbound from the internet:** HTTPS to the careers portal only, through the reverse proxy or WAF.
 - [ ] **Staff:** HTTPS to HRMS from the ministry network or VPN only.
-- [ ] **DMZ to internal:** the portal server to the HRMS site's portal port (`PortalPort`) only. Nothing else.
+- [ ] **DMZ to internal:** the portal server to the HRMS portal-only port (`PORTAL_ONLY_PORTS`) only. Nothing else.
 - [ ] **HRMS outbound:** SQL Server (1433), the model server, the SMTP relay, ClamAV (3310), the OCR service and
       the backup store, if used.
 - [ ] TLS certificates on the two public sites; HSTS is sent by both.
-- [ ] Settings files and `web.config` readable by administrators and the site's own app pool only (the install
-      script sets this). No secrets in source control.
+- [ ] `.env` readable by root only (`chmod 600`). No secrets in source control.
 - [ ] First administrator's password changed after the first sign-in, and `ADMIN_PASSWORD` removed from the settings.
 - [ ] **Assistant permissions:** its tools act as the signed-in staff member with that person's role. Every change it
       proposes needs an **Approve** click by the same person; admin tools are hidden by role and checked again by
@@ -315,7 +250,7 @@ Every setting, by part, is in `docs/SERVICES.md`. The ones needed to start:
   `BACKUP_INTERVAL_HOURS` and keep `BACKUP_KEEP` copies (`BACKUP_S3_*` settings). By default an empty database is
   refilled from the newest export when the API starts (`BACKUP_RESTORE_ON_EMPTY`), which suits the demo; in
   production set `BACKUP_RESTORE_ON_EMPTY=0` and restore deliberately, and use a bucket of its own.
-- **Monitoring:** System Health in HRMS, the Windows Event Log or container logs, OpenTelemetry where set up,
+- **Monitoring:** System Health in HRMS, the container logs, OpenTelemetry where set up,
   and the model server's latency.
 
 ---
@@ -354,5 +289,5 @@ point `BACKUP_S3_*` at the demo's bucket: an empty database would be refilled fr
 - Candidate-facing text never mentions AI, a privacy notice or who reviews applications.
 - Icons are **Phosphor** (`@phosphor-icons/react`, regular weight), the UAE Design System icon set. Arrows and carets
   are mirrored in right-to-left pages.
-- Components come from the UAE Design System. The ministry logo always sits on the left of the header and footer.
+- Components come from the UAE Design System. The ministry logo follows the reading direction, as AEGOV places it (on the right in Arabic pages).
 - The maker is the Ministry of Economy & Tourism.
